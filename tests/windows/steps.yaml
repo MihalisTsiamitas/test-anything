@@ -1,0 +1,33 @@
+# Test task for the «Robot Test ERP» application (test_app.ps1), used by test_windows.py.
+# It also shows what a typical order steps.yaml looks like. Button and field names are
+# written exactly as the test application shows them (Greek UI).
+app: "Robot Test ERP"
+group_by: "Order"
+settings:
+  wait_after_click: 1.5
+parameters:
+  Customer: {ask: "Customer code?", pattern: "CUST\\d{3}", example: "CUST001"}
+  Date: {ask: "Order date?", type: date, default: today}
+  Item: {ask: "Item code?", line: true}
+  Quantity: {ask: "Quantity?", type: number, min: 0.001, line: true}
+  Price: {ask: "Unit price?", type: number, decimal: ",", required: false, line: true}
+steps:
+  - click: "Ενέργειες"                 # opens a menu
+  - click: "Νέα παραγγελία"            # menu item: the window opens after 1 second
+  - wait_for: "Νέα παραγγελία"         # waits for the window
+  - fill:
+      "Πελάτης": "${Customer}"
+      "Ημερομηνία": "${Date}"          # Tab after the date goes to the first cell of the lines
+  - for_each_line:
+      - type: "${Item}"
+      - keys: "{TAB}"
+      - type: "${Quantity}"
+      - keys: "{TAB}"
+      - type: "${Price}"
+      - keys: "{TAB}"                  # last column -> next line (the list scrolls by itself)
+  - click: "Αποθήκευση"                # disabled until a customer is entered
+    saves: true                        # saved here: retry allowed before, never after
+  - expect: "καταχωρήθηκε"
+  - capture: {"Order no": "Τελευταία παραγγελία"}
+on_error:
+  - click: "Ακύρωση"

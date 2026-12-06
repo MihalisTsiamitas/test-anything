@@ -1,0 +1,12 @@
+# Python environment and caches (rebuilt with `uv venv` + requirements.txt)
+.venv/
+__pycache__/
+*.pyc
+
+# Run outputs and recordings: they can hold application data, keep them local
+runs/
+desktop_*/
+recording*.json
+elements.txt
+hover.txt
+*.log

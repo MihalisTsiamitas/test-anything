@@ -1,0 +1,4 @@
+Amount;VAT rate;Expected total;Expected error
+100;24;124,00;
+200;6;212,00;
+-10;24;;πρέπει να είναι θετικό

@@ -1,0 +1,37 @@
+# Example: a data-driven TEST of any Windows application. Nothing is saved.
+# Each data row is one test case: positive cases check the value the form calculates,
+# negative cases check that the form shows the right error for a wrong value.
+# Labels ("Νέο", "Ποσό", "Σύνολο"...) are written exactly as the application shows them.
+app: "Τιμολόγηση"                  # part of the main window title
+
+parameters:                        # asked before every run, checked before touching the app
+  Amount:
+    ask: "Net amount?"
+    type: number
+    decimal: ","                   # 12.5 -> 12,5 as the application expects it
+  VAT rate:
+    ask: "VAT rate (%)?"
+    choices: ["24", "13", "6"]
+  Expected total:
+    ask: "Expected total (empty when an error is expected)?"
+    required: false
+  Expected error:
+    ask: "Expected error message (empty = the case must succeed)?"
+    required: false
+
+answers:
+  "Να αποθηκευτούν οι αλλαγές": "Όχι"   # a test never saves
+
+steps:
+  - click: "Νέο"
+  - wait_for: "Νέο τιμολόγιο"
+  - fill:
+      "Ποσό": "${Amount}"
+      "ΦΠΑ %": "${VAT rate}"
+    expect_error: "${Expected error}"   # negative case: this error MUST appear; empty = no error allowed
+  - expect_value:
+      "Σύνολο": "${Expected total}"     # positive case: the calculated total (empty = must stay empty)
+  - click: "Κλείσιμο"                   # close without saving
+
+on_error:                          # a failed case: close the form without saving
+  - click: "Κλείσιμο"

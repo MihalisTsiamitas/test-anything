@@ -1,0 +1,58 @@
+# Example: an order with many lines. ${Name} takes the value of that parameter / data column.
+# Button and field names ("Νέα", "Πελάτης", "Αποθήκευση"...) are written exactly as the
+# application shows them: the robot finds them by these names. Here: a Greek ERP.
+app: "Παραγγελίες"                 # part of the main window title
+# start: 'C:\ERP\erp.exe'          # optional: starts the application if it is not running
+group_by: "Order"                  # data rows with the same Order number = ONE order
+
+parameters:                        # the values Claude asks for before every run
+  Customer:                        # (and the robot checks before touching the application)
+    ask: "Customer code?"
+    example: "CUST001"
+    pattern: "CUST\\d{3}"           # optional: fixed code format
+  Date:
+    ask: "Order date?"
+    type: date                     # accepts 5/12/26, 05-12-2026 etc. -> 05/12/2026
+    default: today
+  Item:
+    ask: "Item code?"
+    line: true                     # one value per order line
+    example: "ITEM-01"
+  Quantity:
+    ask: "Quantity?"
+    type: number
+    min: 0.001
+    line: true
+    example: "10"
+  Price:
+    ask: "Unit price (empty = list price)?"
+    type: number
+    decimal: ","                   # 3.5 -> 3,5 as the ERP expects it
+    required: false
+    line: true
+    example: "3,50"
+
+answers:                           # known questions -> button (any other question: "Όχι" + error)
+  "Θέλετε να αποθηκεύσετε": "Ναι"
+
+steps:                             # once per order
+  - click: "Νέα"                   # button / menu / tab by its name
+  - fill:                          # header: fields by their label
+      "Πελάτης": "${Customer}"
+      "Ημερομηνία": "${Date}"
+  - click: [40, 260]               # ONE click on the first cell of the first line (position from 'where')
+  - for_each_line:                 # for every line: 6, 8 or 50, the list scrolls by itself
+      - type: "${Item}"
+      - keys: "{TAB}"
+      - type: "${Quantity}"
+      - keys: "{TAB}"
+      - type: "${Price}"
+      - keys: "{TAB}"              # Tab in the last column -> next (new) line
+      # If the ERP needs another way to add a line, instead of the last {TAB}:
+      #   - keys: "{DOWN}"   or   - keys: "{INSERT}"   or   - click: "Νέα γραμμή"
+  - click: "Αποθήκευση"            # or  - keys: "{F9}"  or  - menu: "Αρχείο->Αποθήκευση"
+    saves: true                    # the record is saved here (point of no return)
+  - expect: "καταχωρήθηκε"         # checks that this text appeared (success message)
+
+on_error:                          # after an error: cancel the half-entered order
+  - keys: "{ESC}"
