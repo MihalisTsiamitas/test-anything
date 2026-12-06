@@ -9,7 +9,8 @@ Test Anything is a skill for [Claude Code](https://claude.com/claude-code). It i
 UiPath-style robot (RPA) and UI test tool for Windows desktop applications of any kind: ERP, CRM,
 accounting, laboratory or in-house systems. It drives applications through the Windows accessibility
 layer (UI Automation, MSAA) and Win32, the same interfaces a screen reader uses, and never reads the
-screen as images.
+screen as images. That also makes it **cheap in tokens**: Claude works from compact text, not
+screenshots (see [Token efficiency](#token-efficiency)).
 
 What you can do with it:
 - **Data entry**: one record with values you give now, or hundreds from Excel. Records can have
@@ -57,6 +58,22 @@ The work is split between two roles. That split keeps runs repeatable and audita
    robot validates all of them before it touches the application.
 4. **Run and report.** The robot runs at once. Each run gets its own folder with an HTML report, a
    CSV of results, a log, screenshots of errors and SHA-256 checksums.
+
+## Token efficiency
+
+Agents that drive the screen by looking at it send the model a screenshot at almost every step, and
+each full-screen image costs on the order of a thousand or more input tokens. Test Anything does not
+take screenshots for Claude:
+
+- **Recording is text.** The recorder reads names, values and window titles from UI Automation, not
+  pixels. A whole task arrives as a short readable summary (`desktop_summary.txt`) and small draft
+  YAML files, a few kilobytes of text.
+- **Claude works only at the edges.** It uses tokens to build or fix the YAML and to read the results
+  (`results.csv`, log lines), all text.
+- **The run itself uses no AI.** The robot replays the YAML locally in plain Python, so one record or
+  a thousand records cost the same: no tokens during the run, only a short summary at the end.
+- **Screenshots are for people.** Error screenshots go into `report.html` as evidence. Claude works
+  from the log and the application's messages and opens a screenshot only when the text is not enough.
 
 ## Technology
 
@@ -419,7 +436,7 @@ No code was copied.
 
 | Version | Changes |
 |---|---|
-| 2026-12-06 (d) | Desktop recorder for all windows and applications: Home starts and End stops, each with a silent Windows notification; one draft YAML per application. Flow without extra questions: Claude asks only the values and runs at once. `closes_app` step option with restart from `start:`. Shortcuts sent as virtual-key codes, so they work with any keyboard layout. Technology section in the README |
+| 2026-12-06 (d) | Desktop recorder for all windows and applications: Home starts and End stops, each with a silent Windows notification; one draft YAML per application. Flow without extra questions: Claude asks only the values and runs at once. `closes_app` step option with restart from `start:`. Shortcuts sent as virtual-key codes, so they work with any keyboard layout. Technology and token efficiency sections in the README |
 | 2026-12-06 (c) | Any Windows application: data entry, testing, reading values, repetitive tasks. Negative tests with `expect_error`. Test example. "Which applications work" table. Friendly message when Python packages are missing |
 | 2026-12-06 (b) | Renamed to **Test Anything**. Emergency stop, `--resume` without duplicates, safe retry, `--step` with red outline, locators, object repository, `inspect --hover`, `check --live`, Excel `.xlsx`, optional steps and per-step timeout, run folder with HTML report, run info and SHA-256, screenshot on every error, notification, human pace, evidence-based smart wait. Start-screen check, `on_error_answers`, typo detection for YAML keys. YAML in English. English README |
 | 2026-12-06 (a) | Tests built into the skill (`selftest`). "Robot Test ERP" test app and real Windows test. Menu detection for any toolkit |
