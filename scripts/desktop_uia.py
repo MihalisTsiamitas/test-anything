@@ -40,6 +40,9 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 # UI Automation ids
 UIA_CONTROL_TYPE_PROP, UIA_VALUE_PROP, UIA_LEGACY_VALUE_PROP = 30003, 30045, 30093
 UIA_TEXT_PATTERN = 10014
+# ScrollPattern properties: exact scroll position in % (-1 = cannot scroll that way)
+UIA_SCROLL_H_PCT, UIA_SCROLL_V_PCT = 30053, 30055
+UIA_SCROLL_H_OK, UIA_SCROLL_V_OK = 30057, 30058
 TREE_SCOPE_DESCENDANTS = 4
 CONTROL_TYPES = dict(enumerate((
     "Button", "Calendar", "CheckBox", "ComboBox", "Edit", "Hyperlink", "Image", "ListItem", "List",
@@ -67,6 +70,10 @@ VALUE_IDLE = 0.3                     # read a field this long after its last cha
 QUEUE_BUSY = 20                      # skip hover reads while this many items wait
 MESSAGE_REREAD = 0.4                 # a message window may fill in a moment after it appears
 COMMIT_KEYS = ("{ENTER}", "{ESC}")   # may close the window or clear the field they are typed in
+SCROLL_SETTLE = 0.6                  # read the scroll position this long after the last wheel turn
+SCROLL_SETTLE_DRAG = 0.3             # ... or after the mouse is released from a scrollbar
+SCROLL_PARENT_DEPTH = 8              # from the line under the mouse up to the list that scrolls
+SCROLLBAR_PARTS = ("ScrollBar", "Thumb")
 SHELL_CTX = {"app": de.SHELL_ID, "pid": 0, "hwnd": 0, "window_title": "", "window_kind": "main"}
 
 
@@ -248,6 +255,60 @@ class Uia:
         except Exception:
             return None
 
+    def scroll_of(self, e):
+        """(horizontal %, vertical %) of an element that scrolls, None for a direction it cannot
+        scroll in. None if the element does not scroll at all."""
+        try:
+            # "is True": without ScrollPattern UIA returns its NotSupported object, which is truthy
+            h_ok = e.GetCurrentPropertyValue(UIA_SCROLL_H_OK) is True
+            v_ok = e.GetCurrentPropertyValue(UIA_SCROLL_V_OK) is True
+            if not (h_ok or v_ok):
+                return None
+            h = e.GetCurrentPropertyValue(UIA_SCROLL_H_PCT) if h_ok else None
+            v = e.GetCurrentPropertyValue(UIA_SCROLL_V_PCT) if v_ok else None
+        except Exception:
+            return None
+        pos = tuple(round(float(p), 1)
+                    if isinstance(p, (int, float)) and not isinstance(p, bool) and p >= 0 else None
+                    for p in (h, v))
+        return None if pos == (None, None) else pos
+
+    def scrollable_at(self, x, y):
+        """(element, info, position) of what scrolls under a screen point: the list, not the line
+        or the scrollbar thumb the mouse is on. (None, None, None) if nothing scrolls there."""
+        try:
+            e = self.iuia.ElementFromPoint(self.point(x, y))
+        except Exception:
+            return None, None, None
+        for _ in range(SCROLL_PARENT_DEPTH):
+            if not e:
+                break
+            pos = self.scroll_of(e)
+            if pos is not None:
+                return e, self.info(e), pos
+            try:
+                e = self.walker.GetParentElement(e)
+            except Exception:
+                break
+        return None, None, None
+
+    def in_scrollbar(self, x, y):
+        """True if a screen point is on a scrollbar (thumb, arrows or track)."""
+        try:
+            e = self.iuia.ElementFromPoint(self.point(x, y))
+        except Exception:
+            return False
+        for _ in range(3):
+            if not e:
+                return False
+            try:
+                if CONTROL_TYPES.get(e.CurrentControlType) in SCROLLBAR_PARTS:
+                    return True
+                e = self.walker.GetParentElement(e)
+            except Exception:
+                return False
+        return False
+
     def has_work_controls(self, hwnd):
         """True if a window has fields, lists or tables (a form), False if only text and buttons."""
         try:
@@ -350,7 +411,9 @@ class Worker(threading.Thread):
         self.buf, self.buf_t, self.buf_w = de.TextBuffer(), 0.0, None
         self.field = self.focus_info = self.hover = self.menu_item = None
         self.fg, self.later = None, []
-        self.handlers = {"click": self.on_click, "scroll": self.on_scroll, "hover": self.on_hover,
+        self.scroll_watch = None             # list being scrolled: its position is read when it stops
+        self.handlers = {"click": self.on_click, "release": self.on_release,
+                         "scroll": self.on_scroll, "hover": self.on_hover,
                          "key": self.on_key, "char": self.on_char, "we": self.on_winevent,
                          "proc": self.on_proc}
 
@@ -376,6 +439,7 @@ class Worker(threading.Thread):
             if self.q.empty():
                 self.idle()
         try:
+            self.flush_scroll()
             self.flush_text()
             self.leave_field(time.time())
         except Exception as ex:
@@ -385,6 +449,9 @@ class Worker(threading.Thread):
         f = self.field
         if f and f["dirty"] and time.time() - f["changed"] >= VALUE_IDLE:
             self.refresh_field()
+        sw = self.scroll_watch
+        if sw and time.time() >= sw["due"]:
+            self.flush_scroll()
         now, due = time.time(), [x for x in self.later if x[0] <= time.time()]
         self.later = [x for x in self.later if x[0] > now]
         for _, fn in due:
@@ -623,6 +690,7 @@ class Worker(threading.Thread):
             self.s.add({"type": "text", **r, **self.ctx(self.buf_w)}, self.buf_t)
 
     def on_char(self, ts, p):
+        self.flush_scroll()
         w = self.window(p["fg"], ts)
         if not w or w["app"] == "excluded":
             return
@@ -634,6 +702,7 @@ class Worker(threading.Thread):
         self.mark_dirty()
 
     def on_key(self, ts, p):
+        self.flush_scroll()
         keys = p["keys"]
         if keys.startswith("{VK_LWIN"):          # Win+R, Win+E, Start: Windows itself, whatever
             self.flush_text()                    # window is in front (even Claude's)
@@ -685,6 +754,7 @@ class Worker(threading.Thread):
         return info, "live"
 
     def on_click(self, ts, p):
+        self.flush_scroll()                      # before this click can change the list
         self.refresh_field()
         self.flush_text()
         w = self.window(p["root"], ts)
@@ -694,6 +764,10 @@ class Worker(threading.Thread):
         info, source = self.element_for_click(ts, x, y, w)
         ev = {"type": "click", "button": p["button"], "x": x, "y": y, "rel": self.rel(w, x, y),
               "source": source, **self.ctx(w)}
+        if p["button"] == "left" and self.uia.in_scrollbar(x, y) \
+                and self.watch_scroll(ts, x, y, w, wheel=False):
+            ev["scrollbar"] = True               # drag or click on a scrollbar: the position the
+                                                 # list has at the release is what counts
         if source == "menu" or (info and info["control_type"] == "MenuItem"
                                 and w["kind"] == "menu"):
             ev["window_kind"] = "menu"
@@ -714,6 +788,46 @@ class Worker(threading.Thread):
         self.flush_text()
         self.s.add({"type": "scroll", "x": p["x"], "y": p["y"],
                     "rel": self.rel(w, p["x"], p["y"]), "steps": int(p["dy"]), **self.ctx(w)}, ts)
+        self.watch_scroll(ts, p["x"], p["y"], w, wheel=True)
+
+    def on_release(self, ts, p):
+        """Mouse button up: a scrollbar drag ends here, so its position is read a moment later."""
+        sw = self.scroll_watch
+        if sw and not sw["wheel"] and sw["due"] == float("inf"):
+            sw["ts"], sw["due"] = ts, time.time() + SCROLL_SETTLE_DRAG
+
+    def watch_scroll(self, ts, x, y, w, wheel):
+        """Start (or extend) watching the list under (x, y). Its exact position (%) is recorded
+        when the scrolling stops: SCROLL_SETTLE after the last wheel turn, a moment after the mouse
+        is released from a scrollbar, or at the next click or key. True if a list is watched."""
+        sw = self.scroll_watch
+        if sw and wheel and sw["wheel"] and inside(sw["info"]["rect"], x, y):
+            sw["ts"], sw["due"] = ts, time.time() + SCROLL_SETTLE
+            return True
+        self.flush_scroll()
+        el, info, pos = self.uia.scrollable_at(x, y)
+        if info is None:
+            return False
+        due = time.time() + SCROLL_SETTLE if wheel else float("inf")   # drag: wait for release
+        self.scroll_watch = {"el": el, "info": info, "start": pos, "wheel": wheel, "ts": ts,
+                             "due": due, "x": x, "y": y, "w": w}
+        return True
+
+    def flush_scroll(self):
+        """Record where the watched list stopped. A scrollbar click that did not move it is not
+        recorded (the wheel always is: the first turn may have moved it before it was read)."""
+        sw, self.scroll_watch = self.scroll_watch, None
+        if not sw:
+            return
+        pos = self.uia.scroll_of(sw["el"])
+        if pos is None or (not sw["wheel"] and pos == sw["start"]):
+            return
+        info, w = sw["info"], sw["w"]
+        target = {k: info.get(k, "") for k in ("name", "control_type", "automation_id",
+                                               "class_name")}
+        self.s.add({"type": "scroll_pos", "target": target, "h": pos[0], "v": pos[1],
+                    "x": sw["x"], "y": sw["y"], "rel": self.rel(w, sw["x"], sw["y"]),
+                    **self.ctx(w)}, sw["ts"])
 
     def on_proc(self, ts, p):
         ev = self.app_events.get(p["pid"])

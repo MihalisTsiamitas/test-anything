@@ -200,7 +200,8 @@ def merge_double_clicks(events, max_gap=0.5, max_px=4):
 
 
 # ------------------------------------------------------------------ pieces (one per application)
-PIECE_TYPES = {"click", "key", "text", "field_value", "scroll", "window_opened", "window_closed"}
+PIECE_TYPES = {"click", "key", "text", "field_value", "scroll", "scroll_pos", "window_opened",
+               "window_closed"}
 
 
 def split_pieces(events):
@@ -243,6 +244,30 @@ def _draft_click(ev, kind_key="window_kind"):
             "t": ev.get("t", 0)}
 
 
+def _loc_value(v):
+    """A locator value in quotes when it has spaces or symbols (as testanything reads it)."""
+    v = str(v)
+    if not re.search(r"\s|[>'\"]", v):
+        return v
+    return f'"{v}"' if "'" in v else f"'{v}'"
+
+
+def scroll_locator(target):
+    """How a step finds the element that scrolls: its type and name, else its type and id, else
+    its type and window class (an unnamed list must not match the first list of the window)."""
+    ct, name = target.get("control_type") or "", (target.get("name") or "").strip()
+    aid = (target.get("automation_id") or "").strip()
+    cls = (target.get("class_name") or "").strip()
+    parts = [f"type:{ct}"] if ct else []
+    if name:
+        parts.append(f"name:{_loc_value(name)}")
+    elif aid:
+        parts.append(f"id:{_loc_value(aid)}")
+    elif cls:
+        parts.append(f"class:{_loc_value(cls)}")
+    return " and ".join(parts) or "type:List"
+
+
 def _draft_text(text, fld, t):
     return {"type": "text", "text": text, "t": t,
             "field": {"label": fld.get("label", ""), "password": fld.get("password")}}
@@ -268,7 +293,9 @@ def to_draft_events(events):
         fid = fld.get("fid") if fld.get("control_type") != "Document" else None
         item = None
         if typ == "click":
-            item = _draft_click(ev)
+            # a click/drag on a scrollbar is replayed as its exact position (scroll_pos), never by
+            # clicking the thumb by name
+            item = None if ev.get("scrollbar") else _draft_click(ev)
         elif typ == "text":
             item = _draft_text(finals[fid] if fid in finals else ev.get("text", ""), fld,
                                ev.get("t", 0))
@@ -283,8 +310,16 @@ def to_draft_events(events):
             rel = ev.get("rel") or [ev.get("x"), ev.get("y")]
             item = {"type": "scroll", "x": rel[0], "y": rel[1], "steps": ev.get("steps", 0),
                     "t": ev.get("t", 0)}
+        elif typ == "scroll_pos":
+            while out and out[-1]["type"] == "scroll":
+                out.pop()            # the exact position replaces the wheel turns before it
+            item = {"type": "scroll_to", "target": scroll_locator(ev.get("target") or {}),
+                    "h": ev.get("h"), "v": ev.get("v"), "t": ev.get("t", 0)}
         elif typ == "window_opened":
             item = _draft_window(ev)
+        elif typ == "window_closed" and ev.get("window_kind") == "form" and ev.get("title"):
+            # a form that the previous step closed: the draft checks that it really closes
+            item = {"type": "window_closed", "title": ev["title"], "t": ev.get("t", 0)}
         if item is not None:
             out.append(item)
     return out
@@ -415,7 +450,18 @@ def describe(ev):
         return f"Πλήκτρο {key_label(ev.get('keys', ''))}"
     if typ == "scroll":
         return f"Κύλιση {ev.get('steps', 0)}"
+    if typ == "scroll_pos":
+        tg = ev.get("target") or {}
+        where = tg.get("name") or tg.get("control_type") or "λίστα"
+        pos = [f"κάθετα {_pct(ev['v'])}" if ev.get("v") is not None else "",
+               f"οριζόντια {_pct(ev['h'])}" if ev.get("h") is not None else ""]
+        return f"Θέση κύλισης «{where}»: {', '.join(p for p in pos if p)}"
     return typ or "?"
+
+
+def _pct(p):
+    """60.1 -> «60,1%» (Greek decimal comma)."""
+    return f"{p:g}".replace(".", ",") + "%"
 
 
 def summary_lines(rec):

@@ -58,6 +58,7 @@ import hashlib
 import html
 import json
 import logging
+import math
 import os
 import platform
 import random
@@ -82,6 +83,9 @@ except ImportError as _e:                      # φιλικό μήνυμα αν�
     sys.exit(f"ΔΕΝ ΕΤΡΕΞΕ: λείπει η βιβλιοθήκη «{_missing}». Τρέξτε μία φορά:\n"
              f"  py -m pip install -r \"{os.path.join(os.path.dirname(os.path.abspath(__file__)), 'requirements.txt')}\"\n"
              "(Το Test Anything τρέχει σε Windows.)")
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import uia_fast  # noqa: E402  (γρήγορη ανάγνωση στοιχείων: μία ερώτηση UIA ανά παράθυρο)
 
 # Συντομεύσεις με γράμμα (^v, ^s, %f) στέλνονται με τον κωδικό του πλήκτρου (virtual key). Το
 # pywinauto ψάχνει το γράμμα στην ενεργή διάταξη πληκτρολογίου· σε μη λατινική (π.χ. ελληνική) δεν
@@ -334,7 +338,8 @@ def _norm_label(s):
 
 
 def _name(e):
-    return e.element_info.name or ""
+    s = uia_fast.snap_of(e)                    # όνομα της μαζικής ανάγνωσης (λίγα δευτ.)
+    return s.name if s is not None else (e.element_info.name or "")
 
 
 def _ctype(e):
@@ -342,7 +347,8 @@ def _ctype(e):
 
 
 def _aid(e):
-    return getattr(e.element_info, "automation_id", None) or ""
+    s = uia_fast.snap_of(e)
+    return s.aid if s is not None else (getattr(e.element_info, "automation_id", None) or "")
 
 
 def _first(els):
@@ -419,7 +425,10 @@ def _is_nav(keys):
 
 def _text_of(e):
     """Όνομα και (αν υπάρχει) τιμή ενός στοιχείου."""
+    s = uia_fast.snap_of(e)
     t = _name(e)
+    if s is not None and s.has_value is False:   # η μαζική ανάγνωση: δεν έχει τιμή
+        return t
     try:
         v = e.iface_value.CurrentValue
         if v:
@@ -791,7 +800,11 @@ class Robot:
         for w in self.windows():
             if wt is not None and wt not in _norm_label(_name(w)):
                 continue
-            els = []
+            els = uia_fast.visible_descendants(w)    # μία ερώτηση UIA για όλο το παράθυρο
+            if els is not None:
+                yield w, els
+                continue
+            els = []                                 # όχι UIA: ένα-ένα, όπως πάντα
             try:
                 for e in w.descendants():
                     try:
@@ -909,9 +922,23 @@ class Robot:
             if time.time() >= end:
                 if found is not None:
                     raise LookupError(f"Το «{name}» υπάρχει αλλά είναι ανενεργό (γκρίζο): "
-                                      "μάλλον πρέπει πρώτα να γίνει κάποιο άλλο βήμα")
-                raise LookupError(f"Δεν βρέθηκε στοιχείο «{name}»")
+                                      "μάλλον πρέπει πρώτα να γίνει κάποιο άλλο βήμα"
+                                      + self._blocked_hint())
+                raise LookupError(f"Δεν βρέθηκε στοιχείο «{name}»" + self._blocked_hint())
             _sleep(0.25)
+
+    def _blocked_hint(self):
+        """Αν το κύριο παράθυρο είναι κλειδωμένο (άλλο παράθυρο της εφαρμογής περιμένει απάντηση,
+        π.χ. φόρμα ή διάλογος που έμεινε ανοιχτός): ποιο, για να φαίνεται στο σφάλμα. Αλλιώς ""."""
+        try:
+            if win32gui.IsWindowEnabled(self.main_handle):
+                return ""
+            titles = [_name(w) for w in self.windows() if w is not self.w]
+        except Exception:
+            return ""
+        who = f" «{titles[0]}»" if titles and titles[0] else ""
+        return (f" — το κύριο παράθυρο είναι κλειδωμένο από άλλο παράθυρο{who}, που πρέπει "
+                "πρώτα να κλείσει ή να απαντηθεί")
 
     def _field_candidates(self, label):
         """Τα πεδία καταχώρησης για μια ετικέτα ή εντοπιστή, στο παράθυρο όπου θα ψάξει πρώτα."""
@@ -1141,19 +1168,120 @@ class Robot:
                     raise LookupError(f"Δεν εμφανίστηκε «{name}» μέσα σε {timeout} δευτ.")
             _sleep(0.5)
 
+    def _text_seen(self, text, since=0):
+        """Φαίνεται τώρα το κείμενο στα παράθυρα, στη γραμμή κατάστασης ή σε μήνυμα της εγγραφής;
+        since: μόνο μηνύματα από αυτή τη θέση του self.recent (then: όσα βγήκαν μετά το βήμα)."""
+        target = _norm(text)
+        hay = [_norm(f"{t} {b}") for _, t, b in self.recent[since:]]
+        hay += [_norm(_name(w)) for w in self.windows()] + [_norm(self._status_text())]
+        hay += [_norm(_text_of(e)) for e in self.elements()]
+        return any(target in h for h in hay)
+
     def expect(self, text, timeout=None):
         """Επιβεβαιώνει ότι ένα κείμενο φαίνεται στο παράθυρο ή εμφανίστηκε σε μήνυμα."""
-        target = _norm(text)
         end = time.time() + self._t(timeout)
         while True:
-            hay = [_norm(f"{t} {b}") for _, t, b in self.recent]
-            hay += [_norm(_name(w)) for w in self.windows()] + [_norm(self._status_text())]
-            hay += [_norm(_text_of(e)) for e in self.elements()]
-            if any(target in h for h in hay):
+            if self._text_seen(text):
                 return
             if time.time() >= end:
                 raise AppError(f"Δεν εμφανίστηκε το κείμενο «{text}»")
             _sleep(0.5)
+
+    def _window_open(self, title, main=True, main_before=None):
+        """Είναι ανοιχτό παράθυρο με αυτόν τον τίτλο; Και φόρμα-παράθυρο μέσα στο κύριο (MDI).
+        main=False: ο τίτλος του κύριου παραθύρου δεν μετρά (για «έκλεισε η φόρμα»).
+        main_before: ο τίτλος του κύριου ΠΡΙΝ από το βήμα· τότε το κύριο μετρά μόνο αν ο τίτλος του
+        ΑΛΛΑΞΕ σε αυτόν (π.χ. Explorer -> «Downloads»), όχι αν τον είχε ήδη («ERP - Πελάτες»)."""
+        target = _norm_label(title)
+        for w in self.windows():
+            if w is self.w and (not main or (main_before is not None
+                                             and target in _norm_label(main_before))):
+                continue
+            if target and target in _norm_label(_name(w)):
+                return True
+        return self._locate(title, types=WINDOW_TYPES) is not None
+
+    def _then_before(self):
+        """Ό,τι χρειάζεται το then από την κατάσταση ΠΡΙΝ από το βήμα."""
+        try:
+            title = _name(self.w)
+        except Exception:
+            title = None
+        return {"title": title, "recent": len(self.recent)}
+
+    def _then_fails(self, kind, v, before=None):
+        """Ένας έλεγχος του then: "" αν ισχύει τώρα, αλλιώς τι βρέθηκε αντί γι' αυτό. Ό,τι δεν
+        διαβάστηκε (παράθυρο που άλλαζε εκείνη τη στιγμή) ΔΕΝ μετρά ως «έκλεισε / χάθηκε»."""
+        before = before or {}
+        try:
+            if kind == "window":
+                return "" if self._window_open(v, main_before=before.get("title")) \
+                    else f"δεν άνοιξε το παράθυρο «{v}»"
+            if kind == "closed":
+                return f"δεν έκλεισε το παράθυρο «{v}»" if self._window_open(v, main=False) else ""
+            if kind == "shows":
+                return "" if self._text_seen(v, since=before.get("recent", 0)) \
+                    else f"δεν φαίνεται το κείμενο «{v}»"
+            if kind == "gone":
+                return f"φαίνεται ακόμα το «{v}»" if self._locate(v) is not None else ""
+            if kind == "enabled":
+                el = self._locate(v)
+                if el is None:
+                    return f"δεν βρέθηκε το «{v}»"
+                return "" if _enabled(el) else f"το «{v}» είναι ανενεργό (γκρίζο)"
+            label, exp = v
+            got = self.read_label(label, timeout=0).strip()
+            if (exp == "" and got) or not _same_value(exp, got):
+                return f"«{label}» δείχνει «{got}» αντί για «{exp}»"
+            return ""
+        except LookupError as e:
+            return str(e)
+        except (AppError, StopRequested):
+            raise
+        except Exception as e:
+            return f"δεν διαβάστηκε η οθόνη για «{_then_text(kind, v)}» ({type(e).__name__})"
+
+    def check_then(self, then, row, desc, before=None):
+        """Έλεγχος αποτελέσματος του βήματος (then:): ό,τι πρέπει να ισχύει ΜΕΤΑ το βήμα, όπως το
+        είπε ο χρήστης ή όπως φάνηκε στην καταγραφή (άνοιξε / έκλεισε παράθυρο, κείμενο, τιμή,
+        ενεργό κουμπί). Ξανακοιτάζει κάθε THEN_POLL δευτ. έως THEN_TIMEOUT (ή then: timeout) και
+        στο μεταξύ χειρίζεται μηνύματα όπως πάντα. Δεν ξαναπατά ποτέ το βήμα (όχι διπλή
+        καταχώρηση): αν δεν ισχύσει, ΣΦΑΛΜΑ με ό,τι βρήκε. «Χάθηκε / έκλεισε» μετρά μόνο αν λείπει
+        σε ABSENT_POLLS συνεχόμενους ελέγχους και η εφαρμογή αποκρίνεται (όχι από οθόνη που δεν
+        διαβάστηκε). before: από _then_before(). Επιστρέφει τι επιβεβαιώθηκε."""
+        then = _then_for_row(then, row)
+        if then is None:                 # κενή στήλη του CSV: αυτή η εγγραφή δεν έχει έλεγχο
+            return None
+        try:
+            then = _then_resolve(then, self._obj)          # @όνομα της αποθήκης στοιχείων
+            conds = _then_conditions(then)
+            limit = _then_timeout(then)
+        except (TypeError, ValueError) as e:              # τιμή από το CSV που δεν ταιριάζει
+            raise AppError(f"then: {e}") from None
+        limit = THEN_TIMEOUT if limit is None else limit
+        end, absent = time.time() + limit, {}
+        while True:
+            fails, waiting = [], False
+            for k, v in conds:
+                f = self._then_fails(k, v, before)
+                if k in ("gone", "closed"):
+                    if not f and _is_hung(self.main_handle):
+                        f = f"η εφαρμογή δεν αποκρίνεται: δεν επιβεβαιώθηκε «{_then_text(k, v)}»"
+                    absent[(k, v)] = 0 if f else absent.get((k, v), 0) + 1
+                    if not f and absent[(k, v)] < ABSENT_POLLS:
+                        f, waiting = f"δεν επιβεβαιώθηκε ακόμα «{_then_text(k, v)}»", True
+                if f:
+                    fails.append(f)
+            if not fails:
+                self.check_messages(f"μετά το «{desc}»", wait=0, smart=False)   # μήνυμα μαζί
+                text = "; ".join(_then_text(k, v) for k, v in conds)
+                log.info("[%s] επιβεβαιώθηκε: %s", desc, text)
+                return text
+            confirming = waiting and all(f.startswith("δεν επιβεβαιώθηκε ακόμα") for f in fails)
+            if time.time() >= end and not confirming:
+                raise AppError(f"Μετά το βήμα: {'; '.join(fails)} (περίμενα {limit:g} δευτ.)")
+            _sleep(THEN_POLL)
+            self.check_messages(f"μετά το «{desc}»", wait=0, smart=False)
 
     def screenshot(self, name="screen"):
         fn = f"{name}_{datetime.datetime.now():%Y%m%d_%H%M%S}.png"
@@ -1161,11 +1289,14 @@ class Robot:
         self.shots.append(fn)
 
     def error_shot(self, rec_no):
-        """Εικόνα του πιο πρόσφατου παραθύρου της εφαρμογής τη στιγμή του σφάλματος, ΜΟΝΟ ως
-        τεκμήριο (το ρομπότ δεν τη διαβάζει)."""
+        """Τη στιγμή του σφάλματος: τα στοιχεία της οθόνης σε κείμενο (error_…_elements.txt, για
+        διάγνωση χωρίς εικόνα) και, αν SCREENSHOT_ON_ERROR, εικόνα του πιο πρόσφατου παραθύρου
+        ΜΟΝΟ ως τεκμήριο (ο αυτοματισμός δεν τη διαβάζει)."""
+        stamp = f"error_{rec_no:03d}_{datetime.datetime.now():%H%M%S_%f}"
+        self._dump_elements(f"{stamp}_elements.txt")
         if not SCREENSHOT_ON_ERROR:
             return
-        fn = f"error_{rec_no:03d}_{datetime.datetime.now():%H%M%S_%f}.png"
+        fn = f"{stamp}.png"
         try:
             wins = self.windows()
         except Exception:
@@ -1178,6 +1309,19 @@ class Robot:
             except Exception:
                 continue
 
+    def _dump_elements(self, fn):
+        """Γράφει στον φάκελο της εκτέλεσης τα παράθυρα και τα στοιχεία τους (όπως το inspect)."""
+        try:
+            text = "\n".join(_elements_lines(self))
+        except Exception as e:                    # η εφαρμογή έκλεισε ή άλλαζε εκείνη τη στιγμή
+            text = f"(δεν διαβάστηκαν τα στοιχεία της οθόνης: {e})"
+        try:
+            with open(_out(fn), "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+            log.info("Στοιχεία της οθόνης τη στιγμή του σφάλματος: %s", fn)
+        except OSError as e:
+            log.warning("Δεν γράφτηκε το %s: %s", fn, e)
+
     def _log_step(self, desc, t0, outcome):
         self.step_log.append((datetime.datetime.now().strftime("%H:%M:%S"), self.cur_line, desc,
                               round(time.time() - t0, 2), outcome))
@@ -1188,7 +1332,8 @@ class Robot:
         Επιλογές βήματος: optional (παράλειψη αν δεν εμφανιστεί), timeout (δευτ.), saves (εδώ
         αποθηκεύεται η εγγραφή: πριν από αυτό επιτρέπεται επανάληψη, μετά ποτέ), expect_error
         (αρνητική δοκιμή: το βήμα ΠΡΕΠΕΙ να βγάλει μήνυμα σφάλματος με αυτό το κείμενο· κενό =
-        κανονικό βήμα, ώστε μία στήλη να δίνει και θετικές και αρνητικές περιπτώσεις)."""
+        κανονικό βήμα, ώστε μία στήλη να δίνει και θετικές και αρνητικές περιπτώσεις), then
+        (έλεγχος αποτελέσματος: τι πρέπει να ισχύει ΜΕΤΑ το βήμα, βλ. check_then)."""
         action, arg, opts = _split_step(step)
         if action == "for_each_line":
             return self.for_each_line(arg, row, lines or [row])
@@ -1214,16 +1359,20 @@ class Robot:
         self.full_wait = bool(opts.get("saves") or want_err)
         if opts.get("saves") and self.saved is not None:
             self.saved = True                      # από εδώ και πέρα η εγγραφή μπορεί να αποθηκεύτηκε
-        if action in ("click", "right_click", "double_click", "type", "keys", "menu", "scroll"):
+        if action in ("click", "right_click", "double_click", "type", "keys", "menu", "scroll",
+                      "scroll_to"):
             _pace()
-        t0 = time.time()
+        t0, proved = time.time(), None
         try:
             if want_err:
                 return self._do_expect_error(action, arg, row, desc, want_err, t0)
             if opts.get("closes_app"):
                 out = self._do_close(action, arg, row)
             else:
+                before = self._then_before() if opts.get("then") is not None else None
                 out = self._do(action, arg, row)
+                if before is not None:                 # έλεγχος αποτελέσματος του βήματος
+                    proved = self.check_then(opts["then"], row, desc, before)
         except _SkipStep:
             self.saved = saved_before
             self._log_step(desc, t0, "παραλείφθηκε (βήμα-βήμα)")
@@ -1244,7 +1393,7 @@ class Robot:
             raise
         finally:
             self.step_timeout, self.full_wait = None, False
-        self._log_step(desc, t0, "OK")
+        self._log_step(desc, t0, f"OK · επιβεβαιώθηκε: {proved}" if proved else "OK")
         return out
 
     def _do_close(self, action, arg, row):
@@ -1289,7 +1438,7 @@ class Robot:
         arg = _subst(arg, row, keys=(action == "keys"))
         if action in ("click", "right_click", "double_click", "wait_for"):
             arg = self._obj(arg)
-        elif action in ("fill", "expect_value"):
+        elif action in ("fill", "expect_value", "scroll_to"):
             arg = {self._obj(k): v for k, v in arg.items()}
         elif action == "capture":
             arg = {c: self._obj(v) for c, v in arg.items()}
@@ -1352,7 +1501,52 @@ class Robot:
             mouse.scroll(coords=(r.left + x, r.top + y), wheel_dist=n)
             _sleep(PAUSE)
             return None
+        if action == "scroll_to":       # {εντοπιστής: κάθετη θέση %} ή {εντοπιστής: [οριζόντια, κάθετη]}
+            return self.scroll_to(arg)
         raise ValueError(f"Άγνωστη ενέργεια «{action}»")
+
+    def scroll_to(self, targets):
+        """Κυλά λίστα / πίνακα / έγγραφο ΑΚΡΙΒΩΣ στη θέση (%) που καταγράφηκε, με το ScrollPattern
+        των Windows (όχι με τη ροδέλα: ίδια θέση σε κάθε μέγεθος παραθύρου). Ξαναδιαβάζει τη θέση·
+        αν δεν έφτασε εκεί (± SCROLL_TOLERANCE μονάδες): ΣΦΑΛΜΑ."""
+        for loc, val in targets.items():
+            try:
+                h, v = _scroll_pair(val)
+            except ValueError as e:              # τιμή από το CSV που δεν είναι ποσοστό
+                raise AppError(f"scroll_to «{loc}»: {e}") from None
+            el = _scrollable(self.find(loc))
+            if el is None:
+                raise AppError(f"Το «{loc}» δεν κυλάει τώρα (δεν έχει μπάρα κύλισης)")
+            sp = el.iface_scroll
+            for want, ok, what in ((h, sp.CurrentHorizontallyScrollable, "οριζόντια"),
+                                   (v, sp.CurrentVerticallyScrollable, "κάθετα")):
+                if want is not None and not ok:
+                    raise AppError(f"Το «{loc}» δεν κυλάει {what} τώρα")
+            self._confirm(f"Κύλιση «{loc}» στο {_pct_text(h, v)}", el=el)
+            _check_stop()
+            try:
+                sp.SetScrollPercent(SCROLL_NO_CHANGE if h is None else h,
+                                    SCROLL_NO_CHANGE if v is None else v)
+            except Exception as e:                # π.χ. COM E_INVALIDARG από την εφαρμογή
+                raise AppError(f"Η κύλιση του «{loc}» απέτυχε: {e}") from None
+            got = self._scroll_settled(sp, h, v)
+            for want, have, what in ((h, got[0], "οριζόντια"), (v, got[1], "κάθετη")):
+                if want is not None and abs(have - want) > SCROLL_TOLERANCE:
+                    raise AppError(f"«{loc}»: η {what} θέση έμεινε {have:.1f}% αντί για {want:g}%")
+            log.info("[scroll_to %s] θέση: %s", loc, _pct_text(*(round(g, 1) if g >= 0 else None
+                                                                 for g in got)))
+        return None
+
+    @staticmethod
+    def _scroll_settled(sp, h, v):
+        """Ξαναδιαβάζει τη θέση έως SCROLL_SETTLE_TIMEOUT, μέχρι να φτάσει εκεί που ζητήθηκε."""
+        end = time.time() + SCROLL_SETTLE_TIMEOUT
+        while True:
+            _sleep(max(PAUSE, 0.1))
+            got = (float(sp.CurrentHorizontalScrollPercent), float(sp.CurrentVerticalScrollPercent))
+            if all(w is None or abs(g - w) <= SCROLL_TOLERANCE for w, g in zip((h, v), got)) \
+                    or time.time() >= end:
+                return got
 
     def _verify_focused(self, value, label=None):
         """Μετά από type: ξαναδιαβάζει το πεδίο που έχει το focus (αν είναι πεδίο κειμένου)."""
@@ -1729,10 +1923,221 @@ class Robot:
 
 # ============================================================================ Εκτέλεση
 ACTIONS = ("click", "right_click", "double_click", "fill", "type", "keys", "menu", "wait", "wait_for",
-           "expect", "capture", "expect_value", "screenshot", "scroll", "for_each_line")
-STEP_OPTIONS = ("optional", "timeout", "saves", "expect_error", "closes_app")
+           "expect", "capture", "expect_value", "screenshot", "scroll", "scroll_to", "for_each_line")
+STEP_OPTIONS = ("optional", "timeout", "saves", "expect_error", "closes_app", "then")
 EXPECT_ERROR_ACTIONS = ("click", "right_click", "double_click", "type", "keys", "menu", "fill")
 CLOSES_APP_ACTIONS = ("click", "double_click", "keys", "menu")
+THEN_TIMEOUT = 30                # δευτ.: πόσο περιμένει το then: να ισχύσει (όσο και το wait_for)
+THEN_POLL = 0.3                  # δευτ. ανάμεσα σε δύο ελέγχους του then:
+THEN_TIMEOUT_MAX = 3600          # δευτ.: μεγαλύτερο then: timeout που δέχεται
+THEN_KEYS = ("window", "closed", "shows", "gone", "enabled", "value", "timeout")
+ABSENT_POLLS = 2                 # «χάθηκε / έκλεισε»: τόσοι συνεχόμενοι έλεγχοι χωρίς αυτό
+WINDOW_TYPES = ("Window",)       # φόρμα-παράθυρο μέσα στο κύριο παράθυρο (MDI)
+
+
+def _blank(x):
+    return isinstance(x, str) and not x.strip()
+
+
+def _then_resolve(then, resolve):
+    """Κάθε στόχος του then (τίτλος, κείμενο, εντοπιστής, ετικέτα του value) περνά από το
+    resolve, π.χ. @όνομα της αποθήκης στοιχείων -> εντοπιστής. Νέο αντικείμενο, όχι αλλαγή."""
+    if not isinstance(then, dict):
+        return resolve(then)
+    out = {}
+    for k, v in then.items():
+        if k == "timeout":
+            out[k] = v
+        elif k == "value" and isinstance(v, dict):
+            vals = {}
+            for lab, exp in v.items():
+                r = resolve(lab)
+                if r is None or isinstance(r, (dict, list, bool)):
+                    raise ValueError(f"το then: value θέλει ετικέτα ή εντοπιστή, όχι «{lab}»")
+                vals[r] = exp
+            out[k] = vals
+        elif isinstance(v, list):
+            out[k] = [resolve(x) for x in v]
+        else:
+            out[k] = resolve(v)
+    return out
+
+
+def _then_for_row(then, row):
+    """Το then με τις τιμές της εγγραφής (${στήλη}). Ό,τι ήρθε κενό από το CSV βγαίνει (η στήλη
+    ελέγχεται μόνο όπου έχει τιμή)· σκέτο "" γραμμένο στο YAML μένει (= το πεδίο πρέπει να είναι
+    κενό). None αν δεν μένει κανένας έλεγχος."""
+    if not isinstance(then, dict):
+        s = _subst(then, row)
+        return None if _blank(s) else s
+    out = {}
+    for k, v in then.items():
+        if k == "value" and isinstance(v, dict):
+            vals = {}
+            for lab, exp in v.items():
+                lab2, exp2 = _subst(lab, row), _subst(exp, row)
+                from_csv = isinstance(exp, str) and "${" in exp
+                if not (_blank(lab2) or (from_csv and _blank(exp2))):
+                    vals[lab2] = exp2
+            v = vals or None
+        elif isinstance(v, list):
+            v = [x for x in (_subst(x, row) for x in v) if not _blank(x)] or None
+        else:
+            v = _subst(v, row)
+            v = None if _blank(v) else v
+        if v is not None:
+            out[k] = v
+    return out if set(out) - {"timeout"} else None
+
+
+def _then_conditions(then):
+    """then: -> [(είδος, τιμή)]. Σκέτο κείμενο = shows. Λίστα τιμών = πρέπει να ισχύουν όλες."""
+    if isinstance(then, (str, int, float)) and not isinstance(then, bool):
+        if str(then).strip() == "":
+            raise ValueError("το then είναι κενό")
+        return [("shows", str(then))]
+    if not isinstance(then, dict) or not then:
+        raise ValueError("το then θέλει κείμενο ή {" + "|".join(THEN_KEYS[:-1]) + ": …}")
+    out = []
+    for k, v in then.items():
+        if k not in THEN_KEYS:
+            raise ValueError(f"άγνωστο «{k}» στο then· γίνονται: {', '.join(THEN_KEYS)}")
+        if k == "timeout":
+            continue
+        if k == "value":
+            if not isinstance(v, dict) or not v:
+                raise ValueError("το then: value θέλει  {«ετικέτα»: «τιμή»}")
+            out += [("value", (str(lab), "" if exp is None else str(exp))) for lab, exp in v.items()]
+            continue
+        for x in (v if isinstance(v, list) else [v]):
+            if x is None or isinstance(x, (dict, list, bool)) or str(x).strip() == "":
+                raise ValueError(f"το then: {k} θέλει όνομα ή κείμενο, όχι «{x}»")
+            out.append((k, str(x)))
+    if not out:
+        raise ValueError("το then δεν έχει κανέναν έλεγχο")
+    return out
+
+
+def _then_timeout(then):
+    """Το timeout μέσα στο then (δευτ., 0 έως THEN_TIMEOUT_MAX), αλλιώς None."""
+    if not isinstance(then, dict) or then.get("timeout") is None:
+        return None
+    raw = then["timeout"]
+    try:
+        t = None if isinstance(raw, bool) else float(str(raw).strip().replace(",", "."))
+    except ValueError:
+        t = None
+    if t is None or not math.isfinite(t) or not 0 <= t <= THEN_TIMEOUT_MAX:
+        raise ValueError(f"το then: timeout θέλει δευτερόλεπτα 0-{THEN_TIMEOUT_MAX}, όχι «{raw}»")
+    return t
+
+
+def _then_text(kind, v):
+    """Ένας έλεγχος του then σε μία φράση (log, αναφορά)."""
+    if kind == "value":
+        return f"«{v[0]}» = «{v[1]}»"
+    return {"window": "άνοιξε «{}»", "closed": "έκλεισε «{}»", "shows": "φαίνεται «{}»",
+            "gone": "χάθηκε «{}»", "enabled": "ενεργό «{}»"}[kind].format(v)
+
+
+def _then_error(then, opts, objects=None):
+    """Έλεγχος μορφής του then πριν από την εκτέλεση ("" = σωστό). Με expect_error: «${στήλη}»
+    επιτρέπεται: ελέγχεται μόνο στις εγγραφές όπου η στήλη είναι κενή (δεν περιμένουν σφάλμα)."""
+    err = opts.get("expect_error")
+    if opts.get("closes_app") or (err not in (None, "") and "${" not in str(err)):
+        return ("το then δεν συνδυάζεται με closes_app ούτε με σταθερό expect_error "
+                "(με expect_error: «${στήλη}» γίνεται, και ελέγχεται όπου η στήλη είναι κενή)")
+
+    def resolve(x):
+        return x if isinstance(x, str) and "${" in x else _obj(objects, x)
+    try:
+        then = _then_resolve(then, resolve)
+        conds = _then_conditions(then)
+        t = then.get("timeout") if isinstance(then, dict) else None
+        if not (isinstance(t, str) and "${" in t):
+            _then_timeout(then)
+    except (TypeError, ValueError) as e:
+        return str(e)
+    for kind, v in conds:
+        target = v[0] if kind == "value" else v
+        if kind in ("gone", "enabled", "value") and "${" not in target:
+            try:
+                _parse_locator(target)
+            except ValueError as e:
+                return f"then: {kind}: {e}"
+    return ""
+SCROLL_NO_CHANGE = -1            # UIA_ScrollPatternNoScroll: αυτή η κατεύθυνση μένει όπως είναι
+SCROLL_TOLERANCE = 1.0           # μονάδες %: πόσο μπορεί να απέχει η θέση που έφτασε η λίστα
+SCROLL_PARENT_DEPTH = 4          # από το στοιχείο του εντοπιστή έως αυτό που κυλάει
+SCROLL_SETTLE_TIMEOUT = 2.0      # δευτ.: λίστες WPF/Qt/εικονικές φτάνουν στη θέση με καθυστέρηση
+
+
+def _pct_value(x):
+    """Ποσοστό θέσης κύλισης 0-100 (δέχεται «60,1» και «60.1%»)· None = χωρίς αλλαγή."""
+    if x is None:
+        return None
+    try:
+        if isinstance(x, bool):
+            raise ValueError
+        p = float(str(x).strip().rstrip("%").replace(",", "."))
+    except ValueError:
+        raise ValueError(f"η θέση κύλισης θέλει ποσοστό 0-100, όχι «{x}»") from None
+    if not 0 <= p <= 100:
+        raise ValueError(f"η θέση κύλισης θέλει ποσοστό 0-100, όχι «{x}»")
+    return p
+
+
+def _scroll_pair(val):
+    """Τιμή του scroll_to -> (οριζόντια %, κάθετη %). Σκέτος αριθμός = κάθετη θέση."""
+    if isinstance(val, (list, tuple)):
+        if len(val) != 2:
+            raise ValueError(f"η θέση κύλισης θέλει [οριζόντια, κάθετη], όχι {val!r}")
+        h, v = (_pct_value(x) for x in val)
+    else:
+        h, v = None, _pct_value(val)
+    if h is None and v is None:
+        raise ValueError("η θέση κύλισης είναι κενή")
+    return h, v
+
+
+def _scroll_to_error(arg):
+    """Έλεγχος μορφής του scroll_to πριν από την εκτέλεση ("" = σωστό)."""
+    if not isinstance(arg, dict) or not arg:
+        return ('το scroll_to θέλει  «εντοπιστής»: θέση %, π.χ. '
+                '{"type:List and name:Items View": 60.1}')
+    for k, v in arg.items():
+        if "${" in str(v):               # τιμή από το CSV: ελέγχεται στην εκτέλεση
+            continue
+        try:
+            _scroll_pair(v)
+        except ValueError as e:
+            return f"scroll_to «{k}»: {e}"
+    return ""
+
+
+def _scrollable(el):
+    """Το ίδιο το στοιχείο ή ο πλησιέστερος «γονιός» του που κυλάει (ScrollPattern), αλλιώς None."""
+    for _ in range(SCROLL_PARENT_DEPTH):
+        if el is None:
+            return None
+        try:
+            sp = el.iface_scroll
+            if sp.CurrentVerticallyScrollable or sp.CurrentHorizontallyScrollable:
+                return el
+        except Exception:
+            pass
+        try:
+            el = el.parent()
+        except Exception:
+            return None
+    return None
+
+
+def _pct_text(h, v):
+    """(οριζόντια, κάθετη) -> «κάθετα 60.1%, οριζόντια 0%»."""
+    parts = ([f"κάθετα {v:g}%"] if v is not None else []) + \
+            ([f"οριζόντια {h:g}%"] if h is not None else [])
+    return ", ".join(parts) or "χωρίς αλλαγή"
 
 
 def _split_step(step):
@@ -1803,6 +2208,9 @@ def _check_steps(steps, objects, where="steps"):
             errors.append(f"{where}, βήμα {n}: {e}")
             continue
         if action == "for_each_line":
+            if "then" in opts:
+                errors.append(f"{where}, βήμα {n}: το then δεν μπαίνει στο for_each_line· βάλ' το "
+                              "στο βήμα μέσα του που πρέπει να ελεγχθεί")
             errors += _check_steps(arg, objects, f"{where}, βήμα {n} (for_each_line)")
             continue
         if opts.get("timeout") is not None:
@@ -1821,6 +2229,10 @@ def _check_steps(steps, objects, where="steps"):
             err = _closes_app_error(opts, action, where, n, len(steps))
             if err:
                 errors.append(f"{where}, βήμα {n}: {err}")
+        if "then" in opts:
+            err = _then_error(opts["then"], opts, objects)
+            if err:
+                errors.append(f"{where}, βήμα {n}: {err}")
         targets = []
         if action in ("click", "right_click", "double_click"):
             targets = [(arg, False)]
@@ -1831,6 +2243,12 @@ def _check_steps(steps, objects, where="steps"):
                 errors.append(f"{where}, βήμα {n}: το {action} θέλει  «ετικέτα»: «τιμή»")
                 continue
             targets = [(v if action == "capture" else k, True) for k, v in arg.items()]
+        elif action == "scroll_to":
+            err = _scroll_to_error(arg)
+            if err:
+                errors.append(f"{where}, βήμα {n}: {err}")
+                continue
+            targets = [(k, True) for k in arg]
         for t, need_text in targets:
             try:
                 v = _obj(objects, t)
@@ -2733,6 +3151,8 @@ def check_live(cfg, records):
             todo = [(v, "value") for v in arg.values()]
         elif action == "expect_value":
             todo = [(k, "value") for k in arg]
+        elif action == "scroll_to":
+            todo = [(k, "el") for k in arg]
         elif action == "wait_for":
             todo = [(arg, "wait")]
         else:
@@ -3126,6 +3546,14 @@ def _one_line(s):
     return " ".join(str(s or "").split())
 
 
+def _step_start(lines):
+    """Θέση της γραμμής όπου αρχίζει το τελευταίο βήμα του προχείρου («  - …»)."""
+    for n in range(len(lines) - 1, -1, -1):
+        if lines[n].startswith("  - "):
+            return n
+    return len(lines)
+
+
 def draft_yaml(title, events):
     """Πρόχειρο steps YAML από τα συμβάντα της καταγραφής. Οι τιμές μένουν όπως γράφτηκαν·
     το Claude αποφασίζει μαζί με τον χρήστη ποιες γίνονται ${στήλες} και ποια βήματα
@@ -3159,6 +3587,16 @@ def draft_yaml(title, events):
         flush_fill()
         flush_keys()
 
+    def add_then(kind, title, why):
+        """Έλεγχος αποτελέσματος στο βήμα που μόλις γράφτηκε, από αυτό που είδε η καταγραφή.
+        False αν δεν υπάρχει βήμα να τον πάρει (ή έχει ήδη then)."""
+        last = next((ln for ln in reversed(lines) if not ln.lstrip().startswith("#")), "")
+        if not title or not last.startswith(("  - ", "    ", "      ")) or any(
+                ln.startswith("    then:") for ln in lines[_step_start(lines):]):
+            return False
+        lines.append(f"    then: {{{kind}: {_q(title)}}}   # {why}")
+        return True
+
     i = 0
     while i < len(events):
         ev, typ = events[i], events[i].get("type")
@@ -3173,8 +3611,17 @@ def draft_yaml(title, events):
         if typ == "window":
             if ev.get("kind") == "form":
                 flush_all()
-                lines.append(f"  # window opened: «{_one_line(ev.get('title'))}»")
-                new_form = ev
+                title = _one_line(ev.get("title"))
+                if add_then("window", title, "from the recording: this window opened"):
+                    new_form = None                       # το then περιμένει ήδη να ανοίξει
+                else:
+                    lines.append(f"  # window opened: «{title}»")
+                    new_form = ev
+        elif typ == "window_closed":
+            flush_all()
+            title = _one_line(ev.get("title"))
+            if not add_then("closed", title, "from the recording: this window closed"):
+                lines.append(f"  # window closed: «{title}»")
         elif typ == "popup":
             flush_all()
             lines.append(f"  # message: «{_one_line(ev.get('title'))}» {_one_line(ev.get('text'))}"
@@ -3241,6 +3688,12 @@ def draft_yaml(title, events):
                 total += events[i].get("steps", 0)
             lines.append(f"  - scroll: [{ev.get('x')}, {ev.get('y')}, {total}]"
                          "   # for a list of lines, prefer keys")
+        elif typ == "scroll_to":
+            flush_all()
+            h, v = ev.get("h"), ev.get("v")
+            val = json.dumps(v if h is None else [h, v])
+            lines.append(f"  - scroll_to: {{{_q(ev.get('target', ''))}: {val}}}"
+                         "   # exact scroll position (%) from the recording")
         i += 1
     flush_all()
 
@@ -3255,10 +3708,8 @@ def draft_yaml(title, events):
     return "\n".join(out) + "\n"
 
 
-def inspect(title):
-    """Γράφει στο elements.txt (και στην οθόνη) όλα τα στοιχεία του παραθύρου:
-    είδος, όνομα, automation id, θέση. Από αυτό γράφονται τα βήματα, χωρίς screenshot."""
-    bot = Robot(title)
+def _elements_lines(bot):
+    """Παράθυρα και στοιχεία της εφαρμογής, μία γραμμή το καθένα: είδος | όνομα | id | θέση."""
     wr = bot.w.rectangle()
     lines = []
     for w, els in zip(bot.windows(), bot.elements_by_window()):
@@ -3268,6 +3719,13 @@ def inspect(title):
             lines.append(f"{_ctype(e):<12} | {_name(e)[:60]:<60} | id={_aid(e):<20} | "
                          f"[{r.left - wr.left}, {r.top - wr.top}]")
         lines.append("")
+    return lines
+
+
+def inspect(title):
+    """Γράφει στο elements.txt (και στην οθόνη) όλα τα στοιχεία του παραθύρου:
+    είδος, όνομα, automation id, θέση. Από αυτό γράφονται τα βήματα, χωρίς screenshot."""
+    lines = _elements_lines(Robot(title))
     with open("elements.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     print("\n".join(lines))

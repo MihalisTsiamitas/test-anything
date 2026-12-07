@@ -284,7 +284,10 @@ class Session:
                                    du.GA_ROOT)
 
     def on_click(self, x, y, button, pressed):
-        if not pressed or not self.recording.is_set() or self.stop_evt.is_set():
+        if not self.recording.is_set() or self.stop_evt.is_set():
+            return
+        if not pressed:                  # release: a scrollbar drag ends here (position read then)
+            self.q.put(("release", time.time(), {"x": int(x), "y": int(y)}))
             return
         root = self._root_at(x, y)
         if root and not self.excluded_hwnd(root):

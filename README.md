@@ -99,13 +99,21 @@ take screenshots for Claude:
   emergency stop. It writes one draft YAML per application, plus a readable summary of the whole task.
   The single-window `record "<title>"` (stopped with `Ctrl+Shift+F12`) still exists.
 - Plain-text YAML per task: `click`, `right_click`, `double_click`, `fill`, `type`, `keys`, `menu`,
-  `scroll`, `wait`, `wait_for`, `expect`, `expect_value`, `capture`, `screenshot`, `for_each_line`.
+  `scroll`, `scroll_to`, `wait`, `wait_for`, `expect`, `expect_value`, `capture`, `screenshot`,
+  `for_each_line`. The recorder writes `scroll_to` with the exact scroll position (%) of the list
+  after a mouse-wheel scroll or a scrollbar drag, and the robot sets exactly that position.
 - Records with any number of table lines (`group_by` + `for_each_line`), entered with the keyboard so
   long lists scroll on their own.
 - Step options: `saves: true` (the save step), `optional: true` (a window that only appears
   sometimes), `timeout: N`, `expect_error: "text"` (negative test: this step must show that error),
   `closes_app: true` (the last step closes the application; the next record starts it again from
-  `start:`).
+  `start:`), `then: {...}` (what must be true after the step: a window opened or closed, a text
+  shows, an element is gone or enabled, a field has a value).
+- Step validation without images or AI: after each step the robot waits until its `then:` holds
+  (up to 30 s, handling messages meanwhile) and never repeats the step. The recorder adds
+  `then: {window: ...}` / `then: {closed: ...}` by itself when a step opened or closed a form. The
+  report marks such steps "OK · επιβεβαιώθηκε". On any error the run folder also gets
+  `error_..._elements.txt` with the windows and elements on screen at that moment.
 
 **Finding elements (no images)**
 - By name or label through UI Automation / MSAA, then keyboard, then `[x, y]` as a last resort.
@@ -154,7 +162,17 @@ take screenshots for Claude:
 - A Windows notification when the run ends.
 
 **Speed without losing quality**
-- Human-like pace: about 0.5 s before each action, with ±30% random variation.
+- Fast screen reading (`scripts/uia_fast.py`): all elements of a window come with ONE UI Automation
+  request (CacheRequest), with type, name, id, class, visibility and "has a value", instead of one
+  request per element and property. Same tree view as pywinauto, so the same elements in the same
+  order. pywinauto objects are built only for the elements actually used (click, position).
+  Measured on File Explorer (262 elements): a lookup went from about 0.45 s to 0.23 s and a
+  `then: {gone: ...}` check from 1.5 s to 0.8 s; the gain grows with bigger screens (ERP forms,
+  grids). A name from that read is trusted for at most 2 s and only until the element is used
+  (click, typing); field values are always read live. If the fast read is not possible (not UI
+  Automation, COM error), the robot reads one by one as before.
+- Human-like pace: about 0.5 s before each action, with ±30% random variation
+  (`settings: {human_pace: 0}` turns it off when the application keeps up).
 - Smart wait: after a click the robot continues early **only** when Windows confirms that the
   application has finished and is waiting for input. Otherwise it keeps the full wait.
   - Before the save step and at the end of each record, the rest of the wait is always checked, so a
@@ -369,7 +387,7 @@ Column headers and status values in `results.csv` and `report.html` are currentl
 ## Tests
 
 ```bat
-.venv\Scripts\python tests\run_tests.py            :: logic tests in simulation (288 checks, ~2-3 minutes)
+.venv\Scripts\python tests\run_tests.py            :: logic tests in simulation (394 checks, ~3-4 minutes)
 .venv\Scripts\python tests\run_tests.py --windows  :: + end-to-end test on real Windows
 ```
 
@@ -378,14 +396,15 @@ Column headers and status values in `results.csv` and `report.html` are currentl
   value verification, examples, the "Robot Test ERP" scenario, emergency stop, resume without
   duplicates, retries, step mode, run folder and report, human pace, smart wait (including late
   messages), locators, object repository, hover, `check --live`, Excel, the start-screen check,
-  negative tests (`expect_error`), `closes_app`, layout-independent shortcuts and the recorder
-  notifications.
+  negative tests (`expect_error`), `closes_app`, layout-independent shortcuts, the recorder
+  notifications, exact scroll positions (`scroll_to`), step validation (`then:`) and the fast
+  one-request screen reading.
 - **Windows test** (`tests/windows/`): a small WinForms app, "Robot Test ERP", started through
   PowerShell. The robot enters 3 orders (8, 2 and 1 lines; the last one has an unknown customer).
   The test then compares what the app actually saved with the data. It also checks the report and
   checksums, and runs `--resume` to prove nothing is entered twice.
 
-**Status:** all 288 logic checks pass (Python 3.12). Run `selftest --windows` once to confirm the
+**Status:** all 394 logic checks pass (Python 3.12). Run `selftest --windows` once to confirm the
 real Windows test on your PC.
 
 ## Limits and known issues
@@ -410,6 +429,7 @@ test-anything/
 │   ├── record_desktop.py       desktop recorder (Home/End, all applications)
 │   ├── desktop_events.py       recorder logic: keys, events, pieces per application, drafts
 │   ├── desktop_uia.py          recorder access to UI Automation and Win32
+│   ├── uia_fast.py             fast screen reading: all elements of a window in one UIA request
 │   └── requirements.txt
 ├── references/
 │   └── yaml_reference.md       full YAML reference (Greek)
@@ -436,6 +456,8 @@ No code was copied.
 
 | Version | Changes |
 |---|---|
+| 2026-12-07 | Fast screen reading: one UI Automation request per window (about 2x faster lookups, more on big screens). `then:` hardened: `@name` objects, absence confirmed on two polls and only while the app responds, `shows` counts only messages after the step, main-window title counts only if the step changed it, empty CSV value skips a `value` check, `then` with `expect_error: "${column}"`, timeout range checked |
+| 2026-12-06 (e) | Exact scroll position: the recorder writes `scroll_to` (%) after a mouse-wheel scroll or scrollbar drag, and the robot sets and re-reads that position. Step validation with `then:` (window opened/closed, text, gone, enabled, value), added by the recorder when a form opened or closed. Screen elements written as text on every error. "Not found" says which window locks the main window |
 | 2026-12-06 (d) | Desktop recorder for all windows and applications: Home starts and End stops, each with a silent Windows notification; one draft YAML per application. Flow without extra questions: Claude asks only the values and runs at once. `closes_app` step option with restart from `start:`. Shortcuts sent as virtual-key codes, so they work with any keyboard layout. Technology and token efficiency sections in the README |
 | 2026-12-06 (c) | Any Windows application: data entry, testing, reading values, repetitive tasks. Negative tests with `expect_error`. Test example. "Which applications work" table. Friendly message when Python packages are missing |
 | 2026-12-06 (b) | Renamed to **Test Anything**. Emergency stop, `--resume` without duplicates, safe retry, `--step` with red outline, locators, object repository, `inspect --hover`, `check --live`, Excel `.xlsx`, optional steps and per-step timeout, run folder with HTML report, run info and SHA-256, screenshot on every error, notification, human pace, evidence-based smart wait. Start-screen check, `on_error_answers`, typo detection for YAML keys. YAML in English. English README |

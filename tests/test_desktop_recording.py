@@ -205,6 +205,15 @@ class FakeUia:
     def wake_chromium(self, hwnd):
         pass
 
+    def in_scrollbar(self, x, y):
+        return False
+
+    def scrollable_at(self, x, y):
+        return None, None, None
+
+    def scroll_of(self, e):
+        return None
+
 
 WIN = {100: {"title": "Untitled - Notepad", "class": "Notepad", "pid": 7, "owner": 0},
        200: {"title": "", "class": "#32768", "pid": 7, "owner": 0},

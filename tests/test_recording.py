@@ -175,8 +175,9 @@ print(draft)
 import yaml  # noqa: E402
 cfg = yaml.safe_load(draft)
 steps = [s for s in cfg["steps"]]
-expected = [{"click": "Ενέργειες"}, {"click": "Εκτύπωση"}, {"click": "Νέα"},
-            {"wait_for": "Νέα παραγγελία"}, {"fill": {"Πελάτης": "CUST001"}},
+expected = [{"click": "Ενέργειες"}, {"click": "Εκτύπωση"},
+            {"click": "Νέα", "then": {"window": "Νέα παραγγελία"}},   # the form it opened
+            {"fill": {"Πελάτης": "CUST001"}},
             {"click": "Αποθήκευση", "saves": True}, {"right_click": "ITEM-01"}, {"click": "Διαγραφή"},
             {"double_click": "CUST002"}, {"click": "Αποθήκευση", "saves": True}]
 res = [(steps == expected, f"βήματα:\n  {steps}\n  αναμενόμενα:\n  {expected}"),
